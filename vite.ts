@@ -1,0 +1,91 @@
+import { createHash } from 'node:crypto';
+import { randomWord } from './words.js';
+import type { Plugin } from 'vite';
+import { nameStyle, transformModules, type TransformOptions } from './transform.js';
+import { emptyMap, identifier, quote } from './names.js';
+
+export interface MerpPluginOptions extends Omit<TransformOptions, 'preserveSource' | 'include'> {
+	emitMap?: boolean | string;
+	phase?: 'renderChunk' | 'generateBundle';
+}
+
+export default function merp(options: MerpPluginOptions = {}): Plugin {
+	const style = nameStyle(options.style);
+	if (options.preservePublicNames === false && options.phase !== 'generateBundle')
+		throw new Error('merp: renaming public names requires phase: "generateBundle".');
+	let map = emptyMap();
+	let counter = 0;
+	const names = new Map<string, string>();
+	const occupied = new Set<string>();
+	function filename(original: string) {
+		if (names.has(original)) return names.get(original)!;
+		let name: string;
+		do {
+			name = style === 'word' ? randomWord(options.seed === undefined ? undefined : `${options.seed}:file:${counter++}:${original}`) : '_0x' + createHash('sha256')
+				.update(`${options.seed ?? 'merp'}:${counter++}:${original}`).digest('hex').slice(0, 16);
+		} while (!/^[a-z_][a-z0-9_]*$/i.test(name) || occupied.has(name));
+		occupied.add(name); names.set(original, name);
+		return name;
+	}
+	function transform(code: string, filename: string, reserve = options.reserve) {
+		return transformModules({ ['/' + filename]: code }, {
+			...options, renameFiles: false,
+			preservePublicNames: true, preserveSource: false, reserve
+		}, map).transformed[0]!.text;
+	}
+	return {
+		name: 'merp', apply: 'build', enforce: 'post',
+		configResolved(config) {
+			if (config.build.sourcemap) throw new Error('merp: disable build.sourcemap; obfuscation changes source positions.');
+		},
+		buildStart() { map = emptyMap(); counter = 0; names.clear(); occupied.clear(); },
+		outputOptions(output) {
+			if (options.renameFiles === false) return null;
+			const extension = output.format === "cjs" ? ".cjs" : ".js";
+			return {
+				...output,
+				entryFileNames: chunk => `assets/${filename(chunk.name)}-[hash]${extension}`,
+				chunkFileNames: chunk => `assets/${filename(chunk.name)}-[hash]${extension}`,
+				assetFileNames: asset => `assets/${filename(asset.names[0] ?? 'asset')}-[hash][extname]`,
+			};
+		},
+		renderChunk(code, chunk) {
+			if (options.phase === 'generateBundle') return null;
+			const markers = new Set(code.match(/\b__(?:VITE|vite)[A-Za-z0-9_]*\b/g) ?? []);
+			let transformed = transform(code, chunk.fileName, [...(options.reserve ?? []), ...markers]);
+			if (map.escapeCharacters === false) return { code: transformed, map: null };
+			for (const marker of new Set(code.match(/!~\{[^}]+\}~/g) ?? []))
+				transformed = transformed.replaceAll(quote(marker).slice(1, -1), marker);
+			for (const marker of markers) {
+				transformed = transformed.replaceAll(identifier(marker), marker).replaceAll(quote(marker).slice(1, -1), marker);
+			}
+			return { code: transformed, map: null };
+		},
+		augmentChunkHash() {
+			if (options.phase === 'generateBundle') return JSON.stringify(options);
+		},
+		generateBundle: {
+			order: 'post',
+			handler(_output, bundle) {
+				if (options.phase === 'generateBundle') {
+					const chunks = Object.values(bundle).filter(output => output.type === 'chunk');
+					const modules = Object.fromEntries(chunks.map(chunk => ['/' + chunk.fileName, chunk.code]));
+					const { transformed } = transformModules(modules, {
+						...options, renameFiles: false, preservePublicNames: options.preservePublicNames ?? true,
+					}, map, file => file.slice(1));
+					for (const [index, chunk] of chunks.entries()) chunk.code = transformed[index].text;
+				}
+				map.files = {};
+				for (const [file, output] of Object.entries(bundle)) {
+					const original = output.type === 'chunk' ? output.facadeModuleId ?? output.name : output.names[0] ?? file;
+					map.files[original] = file;
+				}
+				if (options.emitMap) this.emitFile({
+					type: 'asset', fileName: typeof options.emitMap === 'string'
+						? options.emitMap : 'rename-map.json', source: JSON.stringify(map, null, 2) + '\n'
+				});
+			}
+		},
+	};
+}
+export { merp };
