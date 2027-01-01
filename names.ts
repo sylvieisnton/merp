@@ -1,17 +1,16 @@
 import { Project, ts } from "ts-morph";
 import { SourceEdits } from "./edits.js";
-import { wordRewriter } from "./words.js";
 
 export interface NameMap {
 	version: 1;
 	api: Record<string, string>;
 	globals: Record<string, string>;
+	globalNamespaces?: string[];
 	properties: Record<string, string>;
 	exports: Record<string, Record<string, string>>;
 	modules: string[];
 	bindings: { file: string; original: string; obfuscated: string; kind: string }[];
 	files?: Record<string, string>;
-	words?: Record<string, string>;
 	escapeCharacters?: boolean;
 }
 export function emptyMap(): NameMap {
@@ -53,13 +52,26 @@ function unwrap(node: ts.Expression): ts.Expression {
 }
 function key(node: ts.Node | undefined): string | undefined {
 	if (!node) return;
-	if (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+	if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
 	if (ts.isComputedPropertyName(node) && !ts.isIdentifier(node.expression)) return key(node.expression);
 }
 function access(node: ts.Expression) {
 	node = unwrap(node);
 	if (ts.isPropertyAccessExpression(node)) return { object: node.expression, name: node.name.text };
 	if (ts.isElementAccessExpression(node) && !ts.isIdentifier(node.argumentExpression)) return { object: node.expression, name: key(node.argumentExpression) };
+}
+const reflectionKeys = new Map([
+	["Object", new Set(["defineProperty", "getOwnPropertyDescriptor", "hasOwn"])],
+	["Reflect", new Set(["defineProperty", "getOwnPropertyDescriptor", "get", "set", "has", "deleteProperty"])],
+]);
+function reflection(call: ts.CallExpression, checker: ts.TypeChecker) {
+	const callee = access(call.expression);
+	return callee?.name && ts.isIdentifier(callee.object) && reflectionKeys.get(callee.object.text)?.has(callee.name) &&
+		!hasBinding(checker.getSymbolAtLocation(callee.object)) ? callee.name : undefined;
+}
+function commonJs(node: ts.Expression, name: string, checker: ts.TypeChecker) {
+	return ts.isIdentifier(node) && node.text === name && !bindingSymbol(checker, node)?.declarations?.some(declaration =>
+		ts.isParameter(declaration) || ts.isVariableDeclaration(declaration) || ts.isImportSpecifier(declaration));
 }
 export function hasBinding(symbol: ts.Symbol | undefined) {
 	return symbol?.declarations?.some(declaration => !ts.isIdentifier(declaration) &&
@@ -74,14 +86,17 @@ function globalObject(node: ts.Expression, aliases: Set<ts.Symbol>, checker: ts.
 export function globalAliases(source: ts.SourceFile, checker: ts.TypeChecker) {
 	const aliases = new Set<ts.Symbol>();
 	walk(source, node => {
+		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+			ts.isVariableDeclarationList(node.parent) && (node.parent.flags & ts.NodeFlags.Const) &&
+			globalObject(node.initializer, aliases, checker)) {
+			const symbol = checker.getSymbolAtLocation(node.name);
+			if (symbol) aliases.add(symbol);
+		}
 		if (!ts.isCallExpression(node) || !node.arguments.length) return;
 		const callee = unwrap(node.expression);
 		if (!ts.isFunctionExpression(callee) && !ts.isArrowFunction(callee)) return;
 		for (let i = 0; i < callee.parameters.length && i < node.arguments.length; i++) {
-			let root = false;
-			walk(node.arguments[i], part => {
-				if (part.kind === ts.SyntaxKind.ThisKeyword || (ts.isIdentifier(part) && ["globalThis", "self", "window"].includes(part.text))) root = true;
-			});
+			const root = globalObject(node.arguments[i], aliases, checker);
 			const name = callee.parameters[i].name;
 			if (root && ts.isIdentifier(name)) { const symbol = checker.getSymbolAtLocation(name); if (symbol) aliases.add(symbol); }
 		}
@@ -91,8 +106,13 @@ export function globalAliases(source: ts.SourceFile, checker: ts.TypeChecker) {
 export function topLevelBinding(name: ts.Node, source: ts.SourceFile) {
 	let declaration = name;
 	if (ts.isFunctionDeclaration(name.parent) || ts.isClassDeclaration(name.parent)) declaration = name.parent;
+	let hoisted = false;
 	while (declaration.parent && declaration.parent !== source) {
 		if (ts.isFunctionLike(declaration.parent) || ts.isClassLike(declaration.parent)) return false;
+		if (ts.isVariableDeclarationList(declaration.parent)) hoisted = !(declaration.parent.flags & ts.NodeFlags.BlockScoped);
+		if (!hoisted && (ts.isBlock(declaration.parent) || ts.isCatchClause(declaration.parent) ||
+			ts.isCaseBlock(declaration.parent) || ts.isForStatement(declaration.parent) ||
+			ts.isForInStatement(declaration.parent) || ts.isForOfStatement(declaration.parent))) return false;
 		declaration = declaration.parent;
 	}
 	return declaration.parent === source;
@@ -104,14 +124,14 @@ function bindingNames(name: ts.BindingName, callback: (node: ts.Identifier) => v
 const hostGlobals = new Set(["globalThis", "self", "window", "global", "fetch", "console", "location", "document", "navigator", "performance", "crypto", "localStorage", "sessionStorage", "indexedDB", "caches", "postMessage", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "requestAnimationFrame", "cancelAnimationFrame", "WebSocket", "Worker", "SharedWorker", "XMLHttpRequest", "Request", "Response", "Headers", "URL", "URLSearchParams", "Object", "Array", "Promise", "Function", "Symbol", "JSON", "Math", "Reflect", "WebAssembly", "process", "Buffer"]);
 export function discoverNames(sources: ts.SourceFile[], checker: ts.TypeChecker, map: NameMap,
 	next: () => string, reserved: Set<string>, filename: (source: ts.SourceFile) => string,
-	preservePublic: boolean, rewriteWord = (value: string) => value) {
+	preservePublic: boolean) {
 	const aliasesBySource = new Map<ts.SourceFile, Set<ts.Symbol>>();
+	const publications = new Map<ts.SourceFile, { name: string; value: ts.Expression }[]>();
 	const add = (table: Record<string, string>, name: string) => {
-		const rewritten = rewriteWord(name);
-		if (preservePublic && rewritten === name) reserved.add(name);
+		if (preservePublic) reserved.add(name);
 		if (!Object.hasOwn(table, name)) {
 			if (reserved.has(name) || name === "default" || name === "__esModule") table[name] = name;
-			else table[name] = rewritten === name ? next() : rewritten;
+			else table[name] = next();
 		}
 		return table[name];
 	};
@@ -138,23 +158,40 @@ export function discoverNames(sources: ts.SourceFile[], checker: ts.TypeChecker,
 		const script = !ts.isExternalModule(source) && !source.fileName.endsWith(".cjs") &&
 			!(source as ts.SourceFile & { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator;
 		walk(source, node => {
+			if (ts.isCallExpression(node) && node.arguments.length >= 2 && ts.isStringLiteralLike(node.arguments[1]) &&
+				reflection(node, checker) === "defineProperty" && globalObject(node.arguments[0], aliases, checker)) {
+				const name = node.arguments[1].text;
+				if (!hostGlobals.has(name) && !/^on[a-z]/.test(name)) add(map.globals, name);
+			}
 			if (script) {
 				if (ts.isVariableDeclaration(node)) bindingNames(node.name, name => { if (topLevelBinding(name, source)) add(map.globals, name.text); });
 				if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name && topLevelBinding(node.name, source)) add(map.globals, node.name.text);
 			}
 			if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
 				const target = access(node.left);
-				if (target?.name && !hostGlobals.has(target.name) && !/^on[a-z]/.test(target.name) && globalObject(target.object, aliases, checker)) add(map.globals, target.name);
-				if (target?.name && ts.isIdentifier(target.object) && target.object.text === "exports") add(map.api, target.name);
+				if (target?.name && !hostGlobals.has(target.name) && !/^on[a-z]/.test(target.name) && globalObject(target.object, aliases, checker)) {
+					add(map.globals, target.name);
+					if (!publications.has(source)) publications.set(source, []);
+					publications.get(source)!.push({ name: target.name, value: node.right });
+				}
+				if (target?.name && commonJs(target.object, "exports", checker)) add(map.api, target.name);
 				const receiver = target && access(target.object);
-				if (target?.name && receiver?.name === "exports" && ts.isIdentifier(receiver.object) && receiver.object.text === "module") add(map.api, target.name);
-				if (target?.name === "exports" && ts.isObjectLiteralExpression(node.right)) {
+				if (target?.name && receiver?.name === "exports" && commonJs(receiver.object, "module", checker)) add(map.api, target.name);
+				if (target?.name === "exports" && commonJs(target.object, "module", checker) && ts.isObjectLiteralExpression(node.right)) {
 					for (const property of node.right.properties) if ("name" in property) {
 						const name = key(property.name); if (name) add(map.api, name);
 					}
 				}
 			}
 		});
+	}
+	if (Object.keys(map.api).length) {
+		const published = new Set(map.globalNamespaces);
+		for (const [source, entries] of publications) {
+			const { namespace } = discoverNamespaces(source, checker, map, aliasesBySource.get(source)!);
+			for (const entry of entries) if (namespace(entry.value)) published.add(entry.name);
+		}
+		if (published.size) map.globalNamespaces = [...published];
 	}
 	return aliasesBySource;
 }
@@ -168,7 +205,8 @@ interface NameTransformOptions {
 	rewritePath?: (value: string, node: ts.Node) => string;
 	preserveSource?: boolean;
 	escapeCharacters?: boolean;
-	rewriteWord: (value: string) => string;
+	members?: Map<ts.Node, string>;
+	scriptTemplate?: (head: string, filename: string) => boolean;
 }
 
 function mapped(table: Record<string, string>, name: string) {
@@ -177,21 +215,20 @@ function mapped(table: Record<string, string>, name: string) {
 
 function discoverNamespaces(source: ts.SourceFile, checker: ts.TypeChecker, map: NameMap, globals: Set<ts.Symbol>) {
 	const namespaces = new Set<ts.Symbol>();
+	const globalNamespaces = new Set(map.globalNamespaces);
 	const descriptorObjects = new Set<ts.ObjectLiteralExpression>();
 	const symbols = (node: ts.Node) => bindingSymbol(checker, node);
 	function namespace(node: ts.Expression): boolean {
 		node = unwrap(node);
 		if (ts.isIdentifier(node)) {
 			const symbol = symbols(node);
-			if (node.text === "exports" && !symbol?.declarations?.some(declaration =>
-				ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) return true;
+			if (commonJs(node, "exports", checker)) return true;
 			return (!!symbol && namespaces.has(symbol)) ||
-				(!!mapped(map.globals, node.text) && !hasBinding(symbol));
+				(globalNamespaces.has(node.text) && !hasBinding(symbol));
 		}
 		const target = access(node);
-		if (target?.name === "exports" && ts.isIdentifier(target.object) && target.object.text === "module" &&
-			!symbols(target.object)?.declarations?.some(declaration => ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) return true;
-		if (target?.name && globalObject(target.object, globals, checker) && mapped(map.globals, target.name)) return true;
+		if (target?.name === "exports" && commonJs(target.object, "module", checker)) return true;
+		if (target?.name && globalObject(target.object, globals, checker) && globalNamespaces.has(target.name)) return true;
 		return ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
 			(ts.isIdentifier(node.expression) && node.expression.text === "require")) && !!node.arguments[0] &&
 			(!ts.isStringLiteral(node.arguments[0]) || internalImport(node.arguments[0].text));
@@ -219,7 +256,6 @@ function discoverNamespaces(source: ts.SourceFile, checker: ts.TypeChecker, map:
 		else aliases.set(from, [to]);
 	}
 	walk(source, node => {
-		if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === "exports") markNamespace(node.name);
 		if (ts.isCallExpression(node) && node.arguments.length) {
 			const callee = access(node.expression);
 			const callback = node.arguments[0];
@@ -248,7 +284,7 @@ function discoverNamespaces(source: ts.SourceFile, checker: ts.TypeChecker, map:
 		}
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
 			if (ts.isIdentifier(node.left)) trackAlias(node.left, node.right);
-			if (ts.isObjectLiteralExpression(node.right) && access(node.left)?.name === "exports") descriptorObjects.add(node.right);
+			if (ts.isObjectLiteralExpression(node.right) && access(node.left)?.name === "exports" && namespace(node.left)) descriptorObjects.add(node.right);
 		}
 		if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer) && ts.isArrayLiteralExpression(node.expression)) {
 			for (const declaration of node.initializer.declarations) {
@@ -264,7 +300,7 @@ function discoverNamespaces(source: ts.SourceFile, checker: ts.TypeChecker, map:
 }
 
 export function transformNames(source: ts.SourceFile, options: NameTransformOptions) {
-	const { checker, map, rewriteWord } = options;
+	const { checker, map } = options;
 	const encodeString = (value: string) => quote(value, options.escapeCharacters !== false);
 	const encodeIdentifier = (value: string) => identifier(value, options.escapeCharacters !== false);
 	const hasJsx = /\.[jt]sx$/i.test(source.fileName);
@@ -272,43 +308,36 @@ export function transformNames(source: ts.SourceFile, options: NameTransformOpti
 	const { namespace, internalImport, descriptorObjects } = discoverNamespaces(source, checker, map, globals);
 	const edits = new SourceEdits(source);
 	const exports: string[] = [];
-	const publicName = (name: string) => mapped(map.api, name) ?? rewriteWord(name);
-	function embedded(value: string, node: ts.Node) {
-		const path = options.rewritePath?.(value, node) ?? value;
-		const parent = node.parent;
-		if (path !== value || ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent) ||
-			(ts.isCallExpression(parent) && parent.arguments[0] === node &&
-				(parent.expression.kind === ts.SyntaxKind.ImportKeyword ||
-					(ts.isIdentifier(parent.expression) && parent.expression.text === "require"))) ||
-			/^(?:[a-z][\w+.-]*:\/\/|\/\/|data:|blob:|mailto:)/i.test(value)) return path;
-		if (value.length >= 4096 || !/[.(\[]/.test(value)) return rewriteWord(value);
-		value = value.replace(/\b(importScripts|import|require|fetch|new\s+(?:Worker|SharedWorker|URL))\(\s*(["'])([^"'\n]+)\2/g,
-			(match, _call: string, _quote: string, filename: string) => {
-				const rewritten = options.rewritePath?.(filename, node) ?? filename;
-				return rewritten === filename ? match : match.replace(filename, rewritten);
-			});
-		value = value.replace(/(?<![\w$])([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*)|\s*\[\s*(["'])([^"']+)\3\s*\])/g,
-			(match, original: string, member: string | undefined, _quote: string, indexed: string) => {
-				const generated = mapped(map.globals, original);
-				const key = member ?? indexed;
-				return generated ? `${generated}[${JSON.stringify(mapped(map.properties, key) ?? publicName(key))}]` : match;
-			});
-		return rewriteWord(value);
+	const publicName = (name: string) => mapped(map.api, name) ?? name;
+	const scripts = new Map<ts.Node, string>();
+	function script(node: ts.TemplateExpression) {
+		const pieces = [node.head, ...node.templateSpans.map(span => span.literal)];
+		let separator = "__MERP_INTERPOLATION__";
+		while (pieces.some(piece => piece.text.includes(separator))) separator += "_";
+		const code = pieces.map(piece => piece.text).join(separator);
+		const rewritten = rewriteCalls(code, { ...map, escapeCharacters: false }).split(separator);
+		if (rewritten.length !== pieces.length) throw new Error("Cannot safely rewrite script interpolation.");
+		pieces.forEach((piece, index) => scripts.set(piece, rewritten[index]));
 	}
 	function edit(node: ts.Node, text: string) { edits.replace(node, text); }
 	function local(node: ts.Identifier | ts.PrivateIdentifier) {
 		const replacement = options.local(node);
 		if (replacement) return replacement;
-		return ts.isPrivateIdentifier(node) ? "#" + encodeIdentifier(rewriteWord(node.text.slice(1))) : encodeIdentifier(rewriteWord(node.text));
+		return ts.isPrivateIdentifier(node) ? "#" + encodeIdentifier(node.text.slice(1)) : encodeIdentifier(node.text);
 	}
 	function runtimeKey(name: string, object?: ts.Expression, exported = false) {
-		if (mapped(map.properties, name)) return map.properties[name];
 		if (object && mapped(map.globals, name) && globalObject(object, globals, checker)) return map.globals[name];
 		if (mapped(map.api, name) && (exported || (object && namespace(object)))) return map.api[name];
-		return rewriteWord(name);
+		return mapped(map.properties, name) ?? name;
+	}
+	function assignmentReceiver(member: ts.Node) {
+		const object = member.parent;
+		if (ts.isObjectLiteralExpression(object) && ts.isBinaryExpression(object.parent) &&
+			object.parent.left === object && object.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+			return object.parent.right;
 	}
 	function propertyKey(node: ts.Node, name: string, exported = false) {
-		const actual = runtimeKey(name, undefined, exported);
+		const actual = options.members?.get(node) ?? runtimeKey(name, assignmentReceiver(node.parent), exported);
 		return ts.isPropertyAssignment(node.parent) && name === "__proto__" ? encodeString(actual) : `[${encodeString(actual)}]`;
 	}
 	function publicBindings(name: ts.BindingName) {
@@ -328,6 +357,8 @@ export function transformNames(source: ts.SourceFile, options: NameTransformOpti
 		if (exports.length !== before) edit(exportToken, "");
 	}
 	walk(source, node => {
+		if (ts.isTemplateExpression(node) && !ts.isTaggedTemplateExpression(node.parent) &&
+			options.scriptTemplate?.(node.head.text, source.fileName)) script(node);
 		if (ts.isNamespaceExport(node)) { edit(node.name, publicName(node.name.text)); return; }
 		if (ts.isIdentifier(node) && node.text === "const" && ts.isTypeReferenceNode(node.parent) &&
 			node.parent.typeName === node) return;
@@ -346,7 +377,7 @@ export function transformNames(source: ts.SourceFile, options: NameTransformOpti
 			if (ts.isIdentifier(node)) {
 				if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
 					edit(node, runtimeKey(node.text, node.parent.expression));
-				else if (!/^[a-z]/.test(node.text)) edit(node, options.local(node) ?? rewriteWord(node.text));
+				else if (!/^[a-z]/.test(node.text)) edit(node, options.local(node) ?? node.text);
 			}
 			return;
 		}
@@ -379,7 +410,8 @@ export function transformNames(source: ts.SourceFile, options: NameTransformOpti
 			return;
 		}
 		if (ts.isPropertyAccessExpression(node) && !ts.isPrivateIdentifier(node.name)) {
-			edits.add(node.expression.end, node.end, `${node.questionDotToken ? "?." : ""}[${encodeString(runtimeKey(node.name.text, node.expression))}]`);
+			const name = options.members?.get(node.name) ?? runtimeKey(node.name.text, node.expression);
+			edits.add(node.expression.end, node.end, `${node.questionDotToken ? "?." : ""}[${encodeString(name)}]`);
 			return;
 		}
 		if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
@@ -402,29 +434,37 @@ export function transformNames(source: ts.SourceFile, options: NameTransformOpti
 			} else if (ts.isQualifiedName(parent) && parent.right === node) edit(node, runtimeKey(node.text, parent.left as ts.Expression));
 			else edit(node, local(node));
 		}
-		if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) {
+		if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) {
 			const parent = node.parent;
+			if (ts.isTaggedTemplateExpression(parent) || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return;
 			if (ts.isStringLiteral(node) && ts.isExpressionStatement(parent) && node.text === "use strict") return;
 			const property = (ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) ||
 				ts.isGetAccessor(parent) || ts.isSetAccessor(parent)) && parent.name === node;
 			if (property) edit(node, propertyKey(node, node.text, ts.isObjectLiteralExpression(parent.parent) && descriptorObjects.has(parent.parent)));
 			else if (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
-				edit(node, encodeString(runtimeKey(node.text, parent.expression)));
-			else if (ts.isBindingElement(parent) && parent.propertyName === node) edit(node, propertyKey(node, node.text));
-			else if (ts.isComputedPropertyName(parent)) edit(node, encodeString(runtimeKey(node.text)));
-			else if (ts.isCallExpression(parent) && parent.arguments[1] === node && access(parent.expression)?.name &&
-				["defineProperty", "getOwnPropertyDescriptor", "get", "set", "has", "hasOwn"].includes(access(parent.expression)!.name!))
+				edit(node, encodeString(options.members?.get(node) ?? runtimeKey(node.text, parent.expression)));
+			else if (ts.isBindingElement(parent) && parent.propertyName === node) {
+				const declaration = parent.parent.parent;
+				edit(node, `[${encodeString(runtimeKey(node.text, ts.isVariableDeclaration(declaration) ? declaration.initializer : undefined))}]`);
+			}
+			else if (ts.isComputedPropertyName(parent)) {
+				const declaration = ts.isBindingElement(parent.parent) ? parent.parent.parent.parent : undefined;
+				const receiver = declaration && ts.isVariableDeclaration(declaration) ? declaration.initializer : assignmentReceiver(parent.parent);
+				const exported = ts.isObjectLiteralExpression(parent.parent.parent) && descriptorObjects.has(parent.parent.parent);
+				edit(node, encodeString(options.members?.get(node) ?? runtimeKey(node.text, receiver, exported)));
+			}
+			else if (ts.isCallExpression(parent) && parent.arguments[1] === node && reflection(parent, checker))
 				edit(node, encodeString(runtimeKey(node.text, parent.arguments[0])));
 			else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.InKeyword && parent.left === node)
 				edit(node, encodeString(runtimeKey(node.text, parent.right)));
-			else if (ts.isStringLiteral(node) && (node.text.length < 4096 || map.words)) {
-				const value = embedded(node.text, node);
-				if (node.text.length < 4096 || value !== node.text) edit(node, encodeString(value));
+			else if (ts.isNoSubstitutionTemplateLiteral(node) && options.scriptTemplate?.(node.text, source.fileName)) {
+				edit(node, encodeString(rewriteCalls(node.text, { ...map, escapeCharacters: false })));
+			} else if (ts.isStringLiteralLike(node) && node.text.length < 4096) {
+				edit(node, encodeString(options.rewritePath?.(node.text, node) ?? node.text));
 			}
 		}
-		if (ts.isNoSubstitutionTemplateLiteral(node) && !ts.isTaggedTemplateExpression(node.parent)) edit(node, encodeString(embedded(node.text, node)));
 		if ((ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && !ts.isTaggedTemplateExpression((ts.isTemplateSpan(node.parent) ? node.parent.parent : node.parent).parent)) {
-			const content = encodeString(embedded(node.text, node)).slice(1, -1)
+			const content = encodeString(scripts.get(node) ?? node.text).slice(1, -1)
 				.replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
 			edit(node, (ts.isTemplateHead(node) ? "`" : "}") + content + (ts.isTemplateTail(node) ? "`" : "${"));
 		}
@@ -458,7 +498,7 @@ export function rewriteCalls(code: string, map: NameMap) {
 	const source = project.createSourceFile("caller.js", code).compilerNode;
 	const checker = project.getTypeChecker().compilerObject;
 	return transformNames(source, {
-		checker, map, rewriteWord: wordRewriter(map.words), escapeCharacters: map.escapeCharacters,
+		checker, map, escapeCharacters: map.escapeCharacters,
 		local(node) {
 			if (!ts.isIdentifier(node)) return;
 			const symbol = checker.getSymbolAtLocation(node);

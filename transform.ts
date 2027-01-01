@@ -1,7 +1,8 @@
 import { Project, ts } from "ts-morph";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { randomWord, wordAliases, wordRewriter } from "./words.js";
+import { randomWord } from "./words.js";
+import { localProperties } from "./properties.js";
 import { SourceEdits } from "./edits.js";
 import { bindingSymbol, emptyMap, discoverNames, hasBinding, topLevelBinding, transformNames, walk, type NameMap } from "./names.js";
 import { createReferenceRewriter, createSelector, planFiles } from "./paths.js";
@@ -10,7 +11,8 @@ export interface TransformOptions {
 	include?: string[];
 	seed?: string;
 	style?: "hex" | "word";
-	words?: string[];
+	renameLocalProperties?: boolean;
+	scriptTemplate?: (head: string, filename: string) => boolean;
 	reserve?: string[];
 	properties?: string[];
 	escapeCharacters?: boolean;
@@ -78,10 +80,8 @@ export function transformModules(
 	for (const name of requestedProperties) if (runtimeKeys.has(name)) throw new Error(`Cannot mangle runtime hook ${name}`);
 	if (nameMap.version !== 1 || !nameMap.api || !nameMap.globals || !nameMap.properties || !nameMap.exports ||
 		!Array.isArray(nameMap.modules) || !Array.isArray(nameMap.bindings)) throw new Error("Unsupported rename map.");
-	if (options.words?.length) nameMap.words = wordAliases(options.words, options.seed, nameMap.words);
 	const reserved = new Set(options.reserve ?? []);
-	const rewriteWord = wordRewriter(nameMap.words, reserved);
-	const escapeCharacters = options.escapeCharacters ?? nameMap.escapeCharacters ?? (options.style !== "word" && !nameMap.words);
+	const escapeCharacters = options.escapeCharacters ?? nameMap.escapeCharacters ?? options.style !== "word";
 	if (!escapeCharacters || nameMap.escapeCharacters !== undefined) nameMap.escapeCharacters = escapeCharacters;
 
 	const entries = Object.entries(modules);
@@ -90,8 +90,6 @@ export function transformModules(
 	if (originals.size !== jsFiles.length) throw new Error("Module paths overlap.");
 	const original = (file: string) => originals.get(file)!;
 	const selectedFiles = new Set(jsFiles.filter(createSelector(options.include, original)));
-	if (nameMap.words && selectedFiles.size !== jsFiles.length)
-		throw new Error("Shared term renaming requires all callers; omit --include.");
 	for (const asset of assets) {
 		const file = path.resolve(asset);
 		originals.set(file, relative(file));
@@ -115,7 +113,8 @@ export function transformModules(
 		}
 		walk(source, node => {
 			if (options.preserveSource) reserveSourceNames(node, reserved);
-			if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) occupied.add(node.text);
+			if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node) ||
+				(ts.isStringLiteralLike(node) && node.text.length < 128)) occupied.add(node.text);
 			if (selected && (ts.isWithStatement(node) ||
 				(ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "eval"))) {
 				throw new Error(`Dynamic scope (eval/with) in ${source.fileName}; bundle without direct eval before obfuscating.`);
@@ -124,7 +123,7 @@ export function transformModules(
 	}
 	const filenames = planFiles(originals, selectedFiles, options, nameMap);
 	const rewriteReference = createReferenceRewriter(originals, filenames, !!options.preserveSource);
-	for (const table of [nameMap.api, nameMap.globals, nameMap.properties, nameMap.words ?? {}]) for (const name of Object.values(table)) occupied.add(name);
+	for (const table of [nameMap.api, nameMap.globals, nameMap.properties]) for (const name of Object.values(table)) occupied.add(name);
 	const symbolNames = new Map<ts.Symbol, string>();
 	const renames: Rename[] = [];
 	const nextName = createNameGenerator(options, occupied, reserved);
@@ -152,7 +151,7 @@ export function transformModules(
 		discoverNames(untouched, checker, emptyMap(), nextName, reserved, sourcePath, true);
 	}
 	const preservePublic = !!options.preservePublicNames || options.include !== undefined;
-	const aliases = discoverNames(selectedSources, checker, nameMap, nextName, reserved, sourcePath, preservePublic, rewriteWord);
+	const aliases = discoverNames(selectedSources, checker, nameMap, nextName, reserved, sourcePath, preservePublic);
 	for (const source of selectedSources) walk(source, node => {
 		if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isFunctionDeclaration(node) ||
 			ts.isFunctionExpression(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node) ||
@@ -164,8 +163,7 @@ export function transformModules(
 	});
 	for (const original of requestedProperties) {
 		if (reserved.has(original) || Object.hasOwn(nameMap.properties, original)) continue;
-		const rewritten = rewriteWord(original);
-		const obfuscated = rewritten === original ? nextName() : rewritten;
+		const obfuscated = nextName();
 		nameMap.properties[original] = obfuscated;
 		renames.push({ file: "*", original, obfuscated, kind: "property" });
 	}
@@ -174,10 +172,17 @@ export function transformModules(
 		const filename = source.fileName;
 		const rewritePath = (value: string, node: ts.Node) => rewriteReference(value, filename, isModuleSpecifier(node));
 		if (!selectedFiles.has(filename)) return { filename, text: rewriteSourceReferences(source, rewritePath) };
+		const members = options.renameLocalProperties === false || options.preserveSource ? undefined :
+			localProperties(source, checker, name => {
+				if (runtimeKeys.has(name) || reserved.has(name) || Object.hasOwn(nameMap.properties, name)) return;
+				const obfuscated = nextName();
+				renames.push({ file: original(filename), original: name, obfuscated, kind: "property" });
+				return obfuscated;
+			});
 		const text = transformNames(source, {
 			checker, map: nameMap, rewritePath, globalAliases: aliases.get(source),
 			preserveSource: options.preserveSource,
-			escapeCharacters, rewriteWord,
+			escapeCharacters, members, scriptTemplate: options.scriptTemplate,
 			local(node) {
 				const symbol = bindingSymbol(checker, node);
 				const local = symbol && symbolNames.get(symbol);

@@ -23,11 +23,11 @@ Input and output
 Names and compatibility
   --style <style>          hex or word, for all generated names. Default: hex.
   --seed <value>           Seed for reproducible names.
-  --word <term>            Rename a shared internal term in names and strings. Repeatable.
+  --wasm                   Rewrite mapped import and export fields in WebAssembly assets.
   --reserve <name>         Keep a reflected binding or API name. Repeatable.
   --property <name>        Rename an internal property and its accesses. Repeatable.
   --preserve-public        Keep public exports and application globals unchanged.
-  --no-escapes             Keep readable strings and identifiers. Default with --style word or --word.
+  --no-escapes             Keep readable strings and identifiers. Default with --style word.
 
 Bundling
   --bundle                 Bundle entry points and compile source to ESM.
@@ -64,7 +64,7 @@ try {
 		args: process.argv.slice(2), allowPositionals: true, options: {
 			out: { type: "string" }, seed: { type: "string" }, reserve: { type: "string", multiple: true },
 			include: { type: "string", multiple: true },
-			style: { type: "string" }, input: { type: "string" }, word: { type: "string", multiple: true },
+			style: { type: "string" }, input: { type: "string" }, wasm: { type: "boolean" },
 			bundle: { type: "boolean" }, platform: { type: "string" }, external: { type: "string", multiple: true },
 			"no-escapes": { type: "boolean" }, "no-filenames": { type: "boolean" }, "preserve-public": { type: "boolean" },
 			property: { type: "string", multiple: true }, map: { type: "string" }, "use-map": { type: "string" },
@@ -84,7 +84,7 @@ try {
 			bundle: values.bundle, platform: values.platform as ObfuscateOptions["platform"], external: values.external,
 			input: values.input as ObfuscateOptions["input"], renameFiles: !values["no-filenames"],
 			preservePublicNames: values["preserve-public"],
-			escapeCharacters: values["no-escapes"] ? false : undefined, words: values.word,
+			escapeCharacters: values["no-escapes"] ? false : undefined, wasm: values.wasm,
 			seed: values.seed, reserve: values.reserve, properties: values.property, mapFile: values.map, useMap: values["use-map"]
 		});
 		const count = (value: number, noun: string) => `${value} ${noun}${value === 1 ? "" : "s"}`;

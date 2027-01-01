@@ -2,10 +2,13 @@ import { createHash } from 'node:crypto';
 import { randomWord } from './words.js';
 import type { Plugin } from 'vite';
 import { nameStyle, transformModules, type TransformOptions } from './transform.js';
-import { emptyMap, identifier, quote } from './names.js';
+import { emptyMap, identifier, quote, type NameMap } from './names.js';
+import { rewriteWasm } from './wasm.js';
 
 export interface MerpPluginOptions extends Omit<TransformOptions, 'preserveSource' | 'include'> {
 	emitMap?: boolean | string;
+	nameMap?: NameMap | (() => Promise<NameMap>);
+	wasm?: boolean;
 	phase?: 'renderChunk' | 'generateBundle';
 }
 
@@ -38,7 +41,13 @@ export default function merp(options: MerpPluginOptions = {}): Plugin {
 		configResolved(config) {
 			if (config.build.sourcemap) throw new Error('merp: disable build.sourcemap; obfuscation changes source positions.');
 		},
-		buildStart() { map = emptyMap(); counter = 0; names.clear(); occupied.clear(); },
+		async buildStart() {
+			const previous = typeof options.nameMap === 'function' ? await options.nameMap() : options.nameMap;
+			map = previous ? structuredClone(previous) : emptyMap();
+			counter = 0;
+			names.clear();
+			occupied.clear();
+		},
 		outputOptions(output) {
 			if (options.renameFiles === false) return null;
 			const extension = output.format === "cjs" ? ".cjs" : ".js";
@@ -62,7 +71,7 @@ export default function merp(options: MerpPluginOptions = {}): Plugin {
 			return { code: transformed, map: null };
 		},
 		augmentChunkHash() {
-			if (options.phase === 'generateBundle') return JSON.stringify(options);
+			if (options.phase === 'generateBundle') return JSON.stringify([options, map.globals, map.api, map.properties]);
 		},
 		generateBundle: {
 			order: 'post',
@@ -77,6 +86,10 @@ export default function merp(options: MerpPluginOptions = {}): Plugin {
 				}
 				map.files = {};
 				for (const [file, output] of Object.entries(bundle)) {
+					if (options.wasm && output.type === 'asset' && file.endsWith('.wasm')) {
+						if (typeof output.source === 'string') throw new Error('merp: expected binary WebAssembly asset.');
+						output.source = rewriteWasm(output.source, map);
+					}
 					const original = output.type === 'chunk' ? output.facadeModuleId ?? output.name : output.names[0] ?? file;
 					map.files[original] = file;
 				}

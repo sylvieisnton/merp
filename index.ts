@@ -7,10 +7,13 @@ import { SourceEdits } from "./edits.js";
 import { emptyMap, type NameMap } from "./names.js";
 import { createSelector, javascript, sourceCode } from "./paths.js";
 import { nameStyle, transformModules, type TransformOptions } from "./transform.js";
+import { rewriteWasm } from "./wasm.js";
+export { rewriteWasm } from "./wasm.js";
 export { transformModules, type Rename, type TransformOptions } from "./transform.js";
 export { rewriteCalls, type NameMap } from "./names.js";
 
 export interface ObfuscateOptions extends TransformOptions {
+	wasm?: boolean;
 	targets?: string[];
 	outDir?: string;
 	mapFile?: string;
@@ -182,7 +185,9 @@ export async function obfuscate(options: ObfuscateOptions = {}) {
 	for (const asset of assets) {
 		const filename = path.join(outDir, filenames.get(asset)!);
 		const bytes = assetBytes.get(asset) ?? await readFile(asset);
-		await writeOutput(filename, rewriteAsset(asset, bytes, value => rewriteReference(value, asset)));
+		const content = options.wasm && asset.endsWith(".wasm") ? rewriteWasm(bytes, nameMap) :
+			rewriteAsset(asset, bytes, value => rewriteReference(value, asset));
+		await writeOutput(filename, content);
 	}
 	for (const old of obsolete) {
 		if (old !== mapFilename && !outputs.has(old)) await rm(old, { force: true });

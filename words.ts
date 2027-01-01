@@ -37,38 +37,3 @@ export function randomWord(key?: string): string {
 	}
 	throw new Error("Could not generate a clean word name.");
 }
-
-export function wordAliases(words: readonly string[], seed = "merp", previous: Record<string, string> = {}) {
-	const aliases = { ...previous };
-	const used = new Set(Object.values(aliases));
-	const terms = new Set(Object.keys(aliases));
-	for (const word of words) {
-		if (!/^[a-z]+$/i.test(word)) throw new Error(`Expected an alphabetic word: ${word}`);
-		terms.add(word.toLowerCase());
-	}
-	for (const key of terms) {
-		if (Object.hasOwn(aliases, key)) continue;
-		for (let attempt = 0; attempt < 10000; attempt++) {
-			const alias = randomWord(`${seed}:word:${key}:${attempt}`);
-			if (used.has(alias) || [...terms].some(term => alias.includes(term))) continue;
-			aliases[key] = alias;
-			used.add(alias);
-			break;
-		}
-		if (!Object.hasOwn(aliases, key)) throw new Error(`Could not generate an alias for ${key}.`);
-	}
-	return aliases;
-}
-
-export function wordRewriter(aliases: Record<string, string> = {}, reserved = new Set<string>()) {
-	const keys = Object.keys(aliases).sort((a, b) => b.length - a.length);
-	if (!keys.length) return (value: string) => value;
-	if (keys.some(key => !/^[a-z]+$/.test(key) || !/^[a-z]+$/.test(aliases[key]))) throw new Error("Invalid word map.");
-	const pattern = new RegExp(keys.join("|"), "gi");
-	return (value: string) => reserved.has(value) ? value : value.replace(pattern, match => {
-		const alias = aliases[match.toLowerCase()];
-		if (match === match.toUpperCase()) return alias.toUpperCase();
-		if (match[0] === match[0].toUpperCase()) return alias[0].toUpperCase() + alias.slice(1);
-		return alias;
-	});
-}
