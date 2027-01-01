@@ -5,7 +5,7 @@
 	"description": "minify everything really perfectly",
 	"license": "Apache-2.0",
 	"bin": {
-		"merp": "./dist/cli.js"
+		"merp": "dist/cli.js"
 	},
 	"scripts": {
 		"obfuscate": "bun cli.ts",
